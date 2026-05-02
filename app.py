@@ -1,22 +1,20 @@
 import os
-import sqlite3
-import time
+import threading
 import logging
+import sqlite3
+from flask import Flask
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, WebAppInfo
 from telegram.ext import (
     Application, CommandHandler, CallbackQueryHandler,
     ConversationHandler, MessageHandler, filters
 )
 
-# ========================= НАСТРОЙКИ =========================
-BOT_TOKEN = '8730902891:AAHfrqxeEV7bfKKgqdEdhstnQ_LLHpzwEGo'  # замените при необходимости
+# ================= НАСТРОЙКИ =================
+BOT_TOKEN = os.getenv('TELEGRAM_TOKEN', '8730902891:AAHfrqxeEV7bfKKgqdEdhstnQ_LLHpzwEGo')
 DB_NAME = 'bot_database.db'
-# =============================================================
+# ============================================
 
-# ---- СОСТОЯНИЯ ДЛЯ ДОБАВЛЕНИЯ СТРАНИЦЫ ----
-ADD_NAME, ADD_URL, ADD_ICON = range(3)
-
-# ---- РАБОТА С БАЗОЙ ДАННЫХ (SQLite) ----
+# --- Инициализация базы данных ---
 def init_db():
     with sqlite3.connect(DB_NAME) as conn:
         conn.execute('''
@@ -33,10 +31,7 @@ def init_db():
 def add_page(user_id, name, url, icon='🔹'):
     with sqlite3.connect(DB_NAME) as conn:
         cur = conn.cursor()
-        cur.execute(
-            'INSERT INTO pages (user_id, name, url, icon) VALUES (?, ?, ?, ?)',
-            (user_id, name, url, icon)
-        )
+        cur.execute('INSERT INTO pages (user_id, name, url, icon) VALUES (?,?,?,?)', (user_id, name, url, icon))
         conn.commit()
         return cur.lastrowid
 
@@ -59,10 +54,12 @@ def delete_page(page_id, user_id):
         conn.commit()
         return cur.rowcount > 0
 
-# ---- ВСПОМОГАТЕЛЬНЫЕ ФУНКЦИИ ----
+# --- Состояния для ConversationHandler ---
+ADD_NAME, ADD_URL, ADD_ICON = range(3)
+
+# --- Функции бота ---
 async def send_main_menu(update: Update, context, user_id, target_message=None):
     pages = get_user_pages(user_id)
-
     if not pages:
         text = "📭 У вас пока нет сохранённых страниц.\nДобавьте первую с помощью /add"
         if target_message:
@@ -76,24 +73,22 @@ async def send_main_menu(update: Update, context, user_id, target_message=None):
         return
 
     keyboard = []
-    for page_id, name, url, icon in pages:
-        keyboard.append([InlineKeyboardButton(f"{icon} {name}", callback_data=f"open_{page_id}")])
+    for pid, name, url, icon in pages:
+        keyboard.append([InlineKeyboardButton(f"{icon} {name}", callback_data=f"open_{pid}")])
     keyboard.append([InlineKeyboardButton("➕ Добавить страницу", callback_data="add_page")])
     keyboard.append([InlineKeyboardButton("✏️ Редактировать / удалить", callback_data="edit_menu")])
 
     reply_text = "📁 *Ваши страницы:*\nНажми на кнопку, чтобы открыть сайт."
-    reply_markup = InlineKeyboardMarkup(keyboard)
-
+    markup = InlineKeyboardMarkup(keyboard)
     if target_message:
-        await target_message.reply_text(reply_text, reply_markup=reply_markup, parse_mode='Markdown')
+        await target_message.reply_text(reply_text, reply_markup=markup, parse_mode='Markdown')
     elif update.message:
-        await update.message.reply_text(reply_text, reply_markup=reply_markup, parse_mode='Markdown')
+        await update.message.reply_text(reply_text, reply_markup=markup, parse_mode='Markdown')
     elif update.callback_query:
-        await update.callback_query.message.edit_text(reply_text, reply_markup=reply_markup, parse_mode='Markdown')
+        await update.callback_query.message.edit_text(reply_text, reply_markup=markup, parse_mode='Markdown')
     else:
-        await update.effective_chat.send_message(reply_text, reply_markup=reply_markup, parse_mode='Markdown')
+        await update.effective_chat.send_message(reply_text, reply_markup=markup, parse_mode='Markdown')
 
-# ---- ОБРАБОТЧИКИ КОМАНД И КНОПОК ----
 async def start(update: Update, context):
     await send_main_menu(update, context, update.effective_user.id)
 
@@ -120,12 +115,10 @@ async def add_icon(update: Update, context):
     if icon == '-':
         icon = '🔹'
     context.user_data['new_icon'] = icon
-
     user_id = update.effective_user.id
     name = context.user_data['new_name']
     url = context.user_data['new_url']
     icon = context.user_data['new_icon']
-
     add_page(user_id, name, url, icon)
     await update.message.reply_text(f"✅ Страница *{name}* добавлена!", parse_mode='Markdown')
     await send_main_menu(update, context, user_id, target_message=update.message)
@@ -158,8 +151,8 @@ async def edit_menu(update: Update, context):
         await query.message.reply_text("Нет страниц для редактирования.")
         return
     keyboard = []
-    for page_id, name, url, icon in pages:
-        keyboard.append([InlineKeyboardButton(f"🗑 {icon} {name}", callback_data=f"del_{page_id}")])
+    for pid, name, url, icon in pages:
+        keyboard.append([InlineKeyboardButton(f"🗑 {icon} {name}", callback_data=f"del_{pid}")])
     keyboard.append([InlineKeyboardButton("🔙 Назад", callback_data="back_to_main")])
     await query.message.edit_text("🗑 Нажми на страницу, чтобы удалить:", reply_markup=InlineKeyboardMarkup(keyboard))
 
@@ -179,15 +172,12 @@ async def back_to_main(update: Update, context):
     await query.answer()
     await send_main_menu(update, context, query.from_user.id, target_message=query.message)
 
-# ---- ЗАПУСК БОТА С АВТОПЕРЕЗАПУСКОМ ----
+# --- Запуск бота (без бесконечного перезапуска) ---
 def run_bot():
-    application = Application.builder().token(BOT_TOKEN).build()
-
-    # Регистрация обработчиков
-    application.add_handler(CommandHandler('start', start))
-    application.add_handler(CommandHandler('add', start_add))
-
-    conv_handler = ConversationHandler(
+    app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler('start', start))
+    app.add_handler(CommandHandler('add', start_add))
+    conv = ConversationHandler(
         entry_points=[CommandHandler('add', start_add), CallbackQueryHandler(start_add, pattern='^add_page$')],
         states={
             ADD_NAME: [MessageHandler(filters.TEXT & ~filters.COMMAND, add_name)],
@@ -196,27 +186,28 @@ def run_bot():
         },
         fallbacks=[CommandHandler('cancel', cancel)],
     )
-    application.add_handler(conv_handler)
-
-    application.add_handler(CallbackQueryHandler(open_page, pattern='^open_'))
-    application.add_handler(CallbackQueryHandler(edit_menu, pattern='^edit_menu$'))
-    application.add_handler(CallbackQueryHandler(delete_page_callback, pattern='^del_'))
-    application.add_handler(CallbackQueryHandler(back_to_main, pattern='^back_to_main$'))
-
+    app.add_handler(conv)
+    app.add_handler(CallbackQueryHandler(open_page, pattern='^open_'))
+    app.add_handler(CallbackQueryHandler(edit_menu, pattern='^edit_menu$'))
+    app.add_handler(CallbackQueryHandler(delete_page_callback, pattern='^del_'))
+    app.add_handler(CallbackQueryHandler(back_to_main, pattern='^back_to_main$'))
     print("✅ Бот запущен. Используй /start")
-    application.run_polling()
+    app.run_polling()
 
-def main():
+# --- Веб-сервер для Render ---
+flask_app = Flask(__name__)
+
+@flask_app.route('/')
+def health():
+    return "OK", 200
+
+def run_web():
+    port = int(os.environ.get('PORT', 8080))
+    flask_app.run(host='0.0.0.0', port=port)
+
+if __name__ == "__main__":
     init_db()
-    while True:
-        try:
-            run_bot()
-        except Exception as e:
-            logging.error(f"Бот упал: {e}")
-            print(f"Ошибка: {e}. Перезапуск через 10 секунд...")
-            time.sleep(10)
-            continue
-
-if __name__ == '__main__':
-    main()
-    
+    # Запускаем веб-сервер в фоновом потоке
+    threading.Thread(target=run_web, daemon=True).start()
+    # Запускаем бота в главном потоке
+    run_bot()
